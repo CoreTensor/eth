@@ -79,6 +79,7 @@ then `make program-eth-test`. Harnesses: `eth_megatest` (default), `eth_nic_mega
   `eth_nic_megatest` 9482 LUT4 at 110 MHz (target 24 MHz). Not re-run on
   hardware since the split.
 - Not silicon-validated.
+- Known bugs: [BUGS.md](BUGS.md).
 
 ## License
 

@@ -43,6 +43,8 @@ targets currently fail to synthesize (see README, Known issue).
 
 ## Policies
 
+- Known bugs are listed in BUGS.md. Record a bug you find but do not fix
+  there; the commit that fixes a bug deletes its entry.
 - If the test is correct, fix the RTL. Run `make check` before committing.
 - Generic build changes go to rtl-build; shared packages to common.
 - New files carry the SPDX header (copyright CoreTensor Inc.,
