@@ -310,9 +310,13 @@ begin
                         pkt_ready_r <= '1';
 
                         if pkt_valid = '1' and pkt_ready_r = '1' then
-                            -- Store byte into word
-                            wr_word(safe_to_nat(wr_byte_idx) * 8 + 7 downto
-                                    safe_to_nat(wr_byte_idx) * 8) <= pkt_data;
+                            -- Store byte into word (byte-lane loop rather than a
+                            -- dynamic slice, which GHDL synthesis rejects)
+                            for i in 0 to 15 loop
+                                if i = safe_to_nat(wr_byte_idx) then
+                                    wr_word(i * 8 + 7 downto i * 8) <= pkt_data;
+                                end if;
+                            end loop;
                             wr_strb(safe_to_nat(wr_byte_idx)) <= '1';
                             wr_bytes_rem  <= wr_bytes_rem - 1;
                             pkt_bytes_rem <= pkt_bytes_rem - 1;
@@ -324,8 +328,11 @@ begin
                                 -- Beat complete (full, segment end, or pkt end)
                                 pkt_ready_r  <= '0';
                                 m2s_r.wdata  <= wr_word;
-                                m2s_r.wdata(safe_to_nat(wr_byte_idx) * 8 + 7 downto
-                                            safe_to_nat(wr_byte_idx) * 8) <= pkt_data;
+                                for i in 0 to 15 loop
+                                    if i = safe_to_nat(wr_byte_idx) then
+                                        m2s_r.wdata(i * 8 + 7 downto i * 8) <= pkt_data;
+                                    end if;
+                                end loop;
                                 m2s_r.wstrb  <= wr_strb;
                                 m2s_r.wstrb(safe_to_nat(wr_byte_idx)) <= '1';
                                 if wr_bytes_rem = 1 or pkt_last = '1' then
