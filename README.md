@@ -62,7 +62,7 @@ make unit-test MODULE=eth_parser
 Live dependency checkouts: `make check RTL_BUILD=../rtl-build COMMON=../common`.
 
 FPGA (ECP5-5G EVN, Docker): `make docker-eth-test-ecp5 ETH_TEST=<harness>`,
-then `make program-eth-test`. See `fpga/ecp5/ecp5.mk` for harness names.
+then `make program-eth-test`. Harnesses: `eth_megatest` (default), `eth_nic_megatest`.
 
 ## Tests
 
@@ -74,12 +74,10 @@ then `make program-eth-test`. See `fpga/ecp5/ecp5.mk` for harness names.
 
 - Simulation (GHDL): all 44 testbenches pass.
 - FPGA: the architecture notes record earlier LED validation on the
-  ECP5-5G EVN at 24 MHz. **Known issue (inherited from g6):** the current
-  FPGA harness targets do not synthesize. The `eth_megatest` source list
-  lacks `safe_numeric_pkg`, and GHDL synthesis of `eth_rx_ring.vhd` fails
-  for `eth_nic_megatest` ("cannot extract same variable part for dynamic
-  slice"). Several harness names in `ecp5.mk` refer to files that no
-  longer exist.
+  ECP5-5G EVN at 24 MHz. Both harnesses build to bitstreams (ECP5 Docker
+  image, 15 GB cap): `eth_megatest` 1454 LUT4 at 189 MHz,
+  `eth_nic_megatest` 9482 LUT4 at 110 MHz (target 24 MHz). Not re-run on
+  hardware since the split.
 - Not silicon-validated.
 
 ## License
