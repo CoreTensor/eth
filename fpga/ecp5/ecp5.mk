@@ -2,21 +2,19 @@
 # SPDX-License-Identifier: CERN-OHL-S-2.0
 #
 # eth FPGA targets for the Lattice ECP5-5G Evaluation Board.
-# Extracted from g6 boards/ecp5/Makefile.inc.  Shared board files
-# (constraints, common PLL wrappers, scripts) come from
-# $(ECP5_BOARD) = rtl-build/boards/ecp5; this core's tops,
-# firmware and PLLs live in $(ECP5) = fpga/ecp5.
+# Device, tool and Docker settings come from rtl-build's mk/ecp5.mk;
+# the board constraints (ecp5_evn.lpf) from $(ECP5_BOARD) =
+# rtl-build/boards/ecp5.  This core's test harnesses and PLL wrapper
+# live in $(ECP5) = fpga/ecp5.
 
 ECP5 := fpga/ecp5
 include $(RTL_BUILD_DIR)/mk/ecp5.mk
 
-# Ethernet MAC test harnesses (pure RTL, no CPU)
+# Ethernet test harnesses (pure RTL, no CPU)
 # Usage:
 #   make docker-eth-test-ecp5 ETH_TEST=eth_megatest      — MAC + parser megatest
-#   make docker-eth-test-ecp5 ETH_TEST=eth_nic_megatest  — Full NIC megatest
+#   make docker-eth-test-ecp5 ETH_TEST=eth_nic_megatest  — NIC data-path megatest
 #   make program-eth-test                                 — Program FPGA
-# (g6 also listed per-phase harnesses — eth_crc_test, eth_tx_test, ... —
-# whose sources had been removed; only the two megatests exist.)
 # ---------------------------------------------------------------------------
 ETH_TEST ?= eth_megatest
 
