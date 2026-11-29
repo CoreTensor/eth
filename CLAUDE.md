@@ -9,7 +9,7 @@ SPDX-License-Identifier: CERN-OHL-S-2.0
 
 eth: gigabit Ethernet NIC (MAC, parser/RSS/flow table, descriptor-ring DMA,
 EP-ISA packet engine, EPP RV32I policy processor, PCIe function). See
-README.md and docs/architecture.md.
+README.md and DESIGN.md.
 
 **Language constraint:** VHDL-2008 only (Verilog only for ECP5 PLL wrappers).
 
@@ -20,7 +20,7 @@ rtl/            synthesizable sources
 sim/            simulation-only models
 tests/vunit/    tb_<module>.vhd testbenches (auto-discovered), skip lists in tests/skip.mk
 fpga/ecp5/      ECP5 test harnesses, PLL wrapper, ecp5.mk targets
-docs/           architecture notes
+DESIGN.md       design notes
 sources.mk      compile-order manifest (ETH_PKGS, ETH_SRCS)
 eth.mk          project rules; Makefile: thin entry point
 rtl-build/ common/   pinned submodules

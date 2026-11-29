@@ -3,16 +3,12 @@ SPDX-FileCopyrightText: 2026 CoreTensor Inc.
 SPDX-License-Identifier: CERN-OHL-S-2.0
 -->
 
-# Ethernet NIC
+# Ethernet NIC design
 
 A gigabit Ethernet NIC in VHDL-2008.  Full RX/TX data path from PHY to
 DMA, with hardware packet classification, a programmable policy engine,
 and firmware-driven link management.  Targets ECP5 (validated on
 ECP5-5G-EVN at 24 MHz sys_clk) but is vendor-neutral RTL.
-
-**Status (v0.1):** single RX/TX queue (queue 0) wired.  Register map
-defines 8 RXQ + 8 TXQ; RSS produces a queue ID but multi-queue dispatch
-is not yet connected.
 
 ## Design Attributes
 
@@ -28,7 +24,7 @@ is not yet connected.
   buffers are sized to `ETH_MAX_PKT = 2048`.
 - **EP-ISA is optional.** Gated by `G_ENABLE_EPISA` (default false).
   When disabled, the EP-ISA core, map table, shadow buffer, and
-  program SRAM are eliminated.  Resource numbers below include EP-ISA.
+  program SRAM are eliminated.
 - **BRAM inference patterns.** Separate clocked processes with
   unconditional sync reads for ECP5 DP16KD inference throughout
   (pkt_buf, tx_pipe, EP-ISA IMEM/shadow).
@@ -60,20 +56,28 @@ is not yet connected.
    Sideband:  epp_core (RV32I) <-> eth_mailbox <-> Host
               ep_isa_core       <-> eth_flow_table (port 2)
               eth_regs          <-> BAR0
+              pci_cfg_msix      <-> PCI config space
               eth_mdio          <-> PHY MDIO bus
-              eth_irq_coal      -> MSI-X
+              eth_irq_coal      -> msix_engine -> AXI4-Lite MSI writes
               eth_stats         -> BAR0 counters
 ```
 
-Everything is instantiated and wired in `eth_top.vhd`.
+Everything is instantiated and wired in `eth_top.vhd`; `eth_parser` and
+`eth_rss` are instantiated inside `eth_rx_pipe`.  `pci_cfg_msix` and
+`msix_engine` come from the `common` submodule.  MSI-X message writes
+leave on a separate AXI4-Lite master port (`msi_axi_out`), not through
+the 128-bit DMA mux.
 
 ## Data Path
 
 ### RX
 
 1. **PHY** byte stream enters `eth_phy_wrap` (RGMII or SGMII, selected by
-   `G_PHY_TYPE` generic).  An async FIFO is available for PHY-to-system
-   clock domain crossing when the PHY clock differs from sys_clk.
+   `G_PHY_TYPE` generic).  The RX byte stream always passes through a
+   16-entry `eth_async_fifo` (8 data + 1 error bit) inside
+   `eth_phy_wrap`; both of its ports are currently clocked by `clk_125`,
+   so it is the designated CDC point should the PHY RX clock be
+   separated.
 
 2. **MAC RX** (`eth_mac_rx`) strips preamble/SFD, validates FCS via CRC32,
    detects VLAN tags, and tracks frame length.  A 5-byte pipeline FIFO
@@ -180,8 +184,8 @@ Flow table entries and EP-ISA programs resolve to one of:
 | `ACT_PASS`       | Deliver to RSS-selected queue               |
 | `ACT_DROP`       | Discard frame silently                      |
 | `ACT_MARK`       | Deliver with a mark value in the completion  |
-| `ACT_MIRROR`     | Reserved (not yet implemented)              |
-| `ACT_REDIRECT_TXQ` | Reserved (not yet implemented)           |
+| `ACT_MIRROR`     | Reserved (no effect)                        |
+| `ACT_REDIRECT_TXQ` | Reserved (no effect)                     |
 | `ACT_RUN_PROG`   | Invoke EP-ISA program for further classify  |
 | `ACT_PUNT`       | Deliver to queue 0 (fallback / budget exceeded) |
 
@@ -194,28 +198,47 @@ completion ring, IRQ coalescing), MSI-X table/PBA, statistics.
 **BAR2** (64 KB): mailbox command/response rings, doorbells, EP-ISA
 program upload window, map update window.
 
-17 MSI-X vectors: 0-7 per-queue RX, 8-15 per-queue TX (reserved), 16
-async events.  Per-queue coalescing by packet count and timer.  Legacy
-INTx fallback when MSI-X is not enabled.
+17 MSI-X vectors are defined: 0-7 per-queue RX, 8-15 per-queue TX, 16
+async events.  `eth_top` drives vector 0 (RX queue 0, from
+`eth_irq_coal`) and vector 16 (mailbox).  `eth_irq_coal` coalesces by
+packet count and timer.  Legacy INTx (`intx_irq`) is asserted for the
+same sources when MSI-X is not enabled.
 
-PCIe Type 0 config space via `pci_cfg_msix` with MSI-X capability and
-Power Management capability.
+PCIe Type 0 config space via `common`'s `pci_cfg_msix` with MSI-X
+capability (offset 0x50, table at BAR0+0x4000, PBA at BAR0+0x5000) and
+Power Management capability (offset 0x60).  `eth_top` passes the IDs,
+class code and BAR masks as literal generics; the same values are
+defined in `pci_eth_pkg`, which the testbenches use.
 
-## Resource Usage (ECP5-85K, eth_nic_megatest, G_ENABLE_EPISA=true)
+## Resource Usage (ECP5-85K, eth_nic_megatest)
+
+`eth_nic_megatest` instantiates the data-path blocks directly (no
+`eth_top`, PHY, PCI config, mailbox, MDIO, EPP, EP-ISA or MSI-X).
 
 | Resource       | Used    | Available | Utilization |
 |----------------|---------|-----------|-------------|
-| LUT4           | 7,709   | 83,640    | 9%          |
+| LUT4           | 9,482   | 83,640    | 11%         |
 | Flip-flops     | 3,881   | 83,640    | 4%          |
-| Carry (CCU2C)  | 714     | 41,820    | 1%          |
 | BRAM (DP16KD)  | 7       | 208       | 3%          |
 | PLL (EHXPLLL)  | 1       | 4         | 25%         |
 
-Fmax: 65 MHz routed (24 MHz constraint, 2.7x margin).
+Fmax: 110 MHz routed (24 MHz constraint).
 
-## Known Limitations
+## Current Limitations
 
-- **Single queue (v0.1).** Only queue 0 is wired in `eth_top`.
+- **Single queue.** `eth_top` instantiates one RX ring and one TX ring
+  (queue 0).  The register map defines 8 RXQ + 8 TXQ, but only the
+  queue 0 control/base registers reach the rings, and ring size is
+  fixed at `ETH_DEFAULT_RING_SIZE` (16 entries).
+- **RX classification result is not applied.** `eth_rx_pipe` computes
+  an RSS queue and a flow/EP-ISA action, but `eth_top` does not consume
+  them: every received frame is delivered to RX queue 0, `ACT_DROP` and
+  `ACT_PUNT` do not change delivery, and the completion mark field is
+  always zero.
+- **Interrupts.** Only MSI-X vectors 0 (RX queue 0) and 16 (mailbox)
+  are driven.  `eth_irq_coal` thresholds are the constants
+  `ETH_IRQ_PKT_THRESH` (1 packet) and `ETH_IRQ_TIMER_THRESH`; the
+  per-queue IRQ_COAL registers are not wired.
 - **No jumbo frames.** Max frame = 2048 bytes.
 - **IPv6 L4 checksum not computed.** Parser initializes the L4
   pseudo-header accumulator for IPv4 only; `l4_csum_ok` is meaningless
@@ -231,9 +254,10 @@ Fmax: 65 MHz routed (24 MHz constraint, 2.7x margin).
 
 ## Testing
 
-### Simulation (VUnit, `make check-eth`)
+### Simulation (`make check`)
 
-~45 testbenches in `tests/vunit/`, covering every module:
+44 self-checking testbenches in `tests/vunit/`, covering every module,
+`eth_top`, MSI-X and PCI configuration:
 
 | Area            | Key testbenches                                    |
 |-----------------|----------------------------------------------------|
@@ -243,31 +267,25 @@ Fmax: 65 MHz routed (24 MHz constraint, 2.7x margin).
 | DMA             | tb_eth_rx_ring, tb_eth_tx_ring                     |
 | EP-ISA          | tb_ep_isa_alu, tb_ep_isa_core, tb_ep_isa_limits    |
 | EPP             | tb_epp_csr_rw, tb_epp_mbox_cmds, tb_epp_mdio_rw   |
-| Integration     | tb_eth_e2e, tb_eth_e2e_advanced                    |
+| Integration     | tb_eth_top, tb_eth_e2e, tb_eth_e2e_advanced, tb_eth_e2e_stress |
+| PCIe / IRQ      | tb_pci_eth_cfg, tb_eth_msix, tb_eth_irq_coal       |
 
 All testbenches use poll-based completion checking (tolerant of pipeline
 depth changes).
 
-### FPGA Harnesses (`boards/ecp5/`, `make docker-eth-test-ecp5`)
+### FPGA Harnesses (`fpga/ecp5/`, `make docker-eth-test-ecp5`)
 
-Progressive integration tests on ECP5-5G-EVN:
+Self-checking LED harnesses for the ECP5-5G-EVN (24 MHz sys_clk from
+`eth_pll_top.v`); harness source lists are in `fpga/ecp5/ecp5.mk`:
 
-| Phase | Harness            | What it proves                         |
-|-------|--------------------|----------------------------------------|
-| 1     | eth_crc_test       | CRC32 standalone                       |
-| 2     | eth_tx_test        | MAC TX                                 |
-| 3     | eth_loopback_test  | MAC RX+TX loopback                     |
-| 4     | eth_parser_test    | Parser on real frames                  |
-| 5     | eth_megatest       | VLAN + checksum regression             |
-| 10    | eth_txring_test    | TX ring DMA                            |
-| 11    | eth_rxring_test    | RX ring DMA                            |
-| 12    | eth_nic_megatest   | Full NIC: regs, TX+RX, completions, stats, coalescing |
-| 13    | eth_stress_test    | Stress, error injection, IRQ           |
-| 14    | eth_episa_test     | EP-ISA standalone                      |
-| 15    | eth_epp_test       | EPP -> EP-ISA chain                    |
+| Harness            | What it checks                                        |
+|--------------------|-------------------------------------------------------|
+| eth_megatest       | MAC TX -> MAC RX -> parser: ARP, IPv4/UDP fields, VLAN, IP checksum good/bad (12 tests) |
+| eth_nic_megatest   | Data path with BRAM-backed AXI memory (`common`'s `eth_bram_axi_slave`): registers, TX+RX rings, completions, RX data, stats, IRQ coalescing (8 tests) |
 
-LED protocol: D12 = heartbeat (PLL locked), D11-D5 = test progress.
-Knight rider on D11-D5 = all tests passed.
+LED protocol (LEDs active-low): LED7 = heartbeat; LED6:0 = current test
+number while running, failing test number on failure, knight rider on
+pass.
 
 ```bash
 make docker-eth-test-ecp5 ETH_TEST=eth_nic_megatest
@@ -277,10 +295,12 @@ make program-eth-test
 ## Build
 
 ```bash
-make lint-eth          # Syntax check
-make check-eth         # Full simulation suite
-make fast              # Quick gate (all groups)
+make lint                           # lint (--warn-error)
+make check                          # lint + all unit tests
+make unit-test MODULE=eth_parser    # one testbench
 ```
 
-Source order is defined in `sources.mk`.  Packages first, then
-modules in dependency order, `eth_top.vhd` last.
+Source order is defined in `sources.mk` (`ETH_PKGS`, `ETH_SRCS`):
+packages first, then modules in dependency order, `eth_top.vhd` last.
+Shared packages and `pci_cfg_msix`/`msix_engine` come from
+`common/sources.mk`.
