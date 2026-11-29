@@ -14,7 +14,7 @@ interface (configuration space, BARs, MSI-X).
 Byte-wide datapath, store-and-forward on both paths, 128-bit AXI4 DMA,
 2048-byte maximum frame. Status: single RX/TX queue wired; the register map
 defines 8+8 queues, and RSS computes a queue ID, but multi-queue dispatch is
-not yet connected. Design details: [docs/architecture.md](docs/architecture.md).
+not yet connected. Design details: [DESIGN.md](DESIGN.md).
 
 ## Blocks
 
@@ -73,7 +73,7 @@ then `make program-eth-test`. Harnesses: `eth_megatest` (default), `eth_nic_mega
 ## Validation status
 
 - Simulation (GHDL): all 44 testbenches pass.
-- FPGA: the architecture notes record earlier LED validation on the
+- FPGA: DESIGN.md records earlier LED validation on the
   ECP5-5G EVN at 24 MHz. Both harnesses build to bitstreams (ECP5 Docker
   image, 15 GB cap): `eth_megatest` 1454 LUT4 at 189 MHz,
   `eth_nic_megatest` 9482 LUT4 at 110 MHz (target 24 MHz). Not re-run on
