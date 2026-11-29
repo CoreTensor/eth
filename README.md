@@ -12,9 +12,10 @@ policy processor (EPP) for link management, behind a PCIe function
 interface (configuration space, BARs, MSI-X).
 
 Byte-wide datapath, store-and-forward on both paths, 128-bit AXI4 DMA,
-2048-byte maximum frame. Status: single RX/TX queue wired; the register map
-defines 8+8 queues, and RSS computes a queue ID, but multi-queue dispatch is
-not yet connected. Design details: [docs/architecture.md](docs/architecture.md).
+2048-byte maximum frame. Current limitations: one RX and one TX queue are
+wired (the register map defines 8+8), and the RX classification result (RSS
+queue, flow/EP-ISA action) is computed but not applied to delivery. Design
+details and the full list: [DESIGN.md](DESIGN.md).
 
 ## Blocks
 
@@ -43,7 +44,7 @@ not yet connected. Design details: [docs/architecture.md](docs/architecture.md).
 | `rtl/ep_isa_pkg.vhd`, `ep_isa_core.vhd`, `ep_isa_decode.vhd`, `ep_isa_alu.vhd`, `ep_isa_map.vhd` | EP-ISA | Optional (`G_ENABLE_EPISA`) bounded packet-processing engine: 64-bit instructions, decoder, ALU, hash-map storage |
 | `rtl/epp_core.vhd`, `epp_isa_pkg.vhd`, `epp_dmem_pkg.vhd`, `epp_ucode_pkg.vhd` | EPP | Ethernet policy processor: RV32I subset + Ethernet extensions, firmware ROM and data memory |
 | `sim/eth_phy_model.vhd` | `eth_phy_model` | Simulation-only PHY model: frame injection and capture (not used by the current tests) |
-| `fpga/ecp5/eth_megatest.vhd`, `eth_nic_megatest.vhd`, `eth_pll_top.v` | FPGA harnesses | ECP5 LED-validation harnesses (MAC + parser; full NIC) and PLL wrapper |
+| `fpga/ecp5/eth_megatest.vhd`, `eth_nic_megatest.vhd`, `eth_pll_top.v` | FPGA harnesses | ECP5 LED-validation harnesses (MAC + parser; NIC data path) and PLL wrapper |
 
 `sources.mk` exports `ETH_PKGS` and `ETH_SRCS` (compile order, prefixed
 with `$(ETH_DIR)`). Dependencies: `common` (AXI packages, MSI-X engine,
@@ -73,12 +74,13 @@ then `make program-eth-test`. Harnesses: `eth_megatest` (default), `eth_nic_mega
 ## Validation status
 
 - Simulation (GHDL): all 44 testbenches pass.
-- FPGA: the architecture notes record earlier LED validation on the
+- FPGA: DESIGN.md records earlier LED validation on the
   ECP5-5G EVN at 24 MHz. Both harnesses build to bitstreams (ECP5 Docker
   image, 15 GB cap): `eth_megatest` 1454 LUT4 at 189 MHz,
-  `eth_nic_megatest` 9482 LUT4 at 110 MHz (target 24 MHz). Not re-run on
+  `eth_nic_megatest` 9052 LUT4 at 110 MHz (target 24 MHz). Not re-run on
   hardware since the split.
 - Not silicon-validated.
+- Known bugs: [BUGS.md](BUGS.md).
 
 ## License
 
