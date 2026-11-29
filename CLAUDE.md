@@ -38,8 +38,7 @@ make check RTL_BUILD=../rtl-build COMMON=../common   # live dependency checkouts
 
 Always synthesize in Docker (`make docker-eth-test-ecp5 ETH_TEST=...`);
 run long synthesis in the background and poll. After synthesis report
-Fmax/LUTs/FFs/BRAMs, the bitstream path and its SHA256. The FPGA harness
-targets currently fail to synthesize (see README, Known issue).
+Fmax/LUTs/FFs/BRAMs, the bitstream path and its SHA256.
 
 ## Policies
 
