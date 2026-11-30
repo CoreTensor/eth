@@ -3,347 +3,224 @@ SPDX-FileCopyrightText: 2026 CoreTensor Inc.
 SPDX-License-Identifier: CERN-OHL-S-2.0
 -->
 
-# Ethernet NIC design
+# Ethernet controller design
 
-A gigabit Ethernet NIC in VHDL-2008.  RX/TX data path from PHY to
-DMA, with hardware packet classification, an optional programmable
-packet engine (EP-ISA), and an embedded RV32I-subset policy processor
-(EPP) behind a mailbox.  The RTL is vendor-neutral; the FPGA test
-harnesses target the ECP5-5G-EVN at 24 MHz.
+The NIC decouples the PHY's byte stream from host-memory transactions with
+store-and-forward buffers in both directions. RX makes a frame visible only
+after MAC validation. TX gathers a frame before emission so the NIC can insert
+a tag and update a checksum without relying on timely host-memory reads once
+transmission starts. Each direction has one descriptor ring and can request
+the shared AXI4 master independently.
 
-## Design Attributes
-
-- **Single clock.** `eth_top` has one clock input, `clk`; it also
-  drives the PHY wrapper's `clk_125` and the RGMII TXC, so it must run
-  at 125 MHz for gigabit operation.
-- **Byte-wide datapath.** The MAC/parser/pipe chain is 8 bits wide.
-  The MAC and TX path move one byte per clock; the two read ports of
-  the RX packet buffer deliver one byte every two clocks (see
-  [BUGS.md](BUGS.md)).
-- **Store-and-forward on both paths.** RX buffers complete frames
-  before classification (FCS validation).  TX buffers complete frames
-  before MAC (checksum offload, VLAN insertion).  No cut-through.
-- **128-bit AXI4 DMA.** Descriptors (64 B = 4 beats), completions
-  (32 B = 2 beats), and packet data all use 128-bit burst transfers.
-- **2048-byte max frame.** No jumbo frame support; `eth_mac_rx` flags
-  frames longer than `ETH_MAX_PKT = 2048` bytes (including FCS) as
-  errors, and the RX and TX buffers are 2048 bytes.
-- **EP-ISA is optional.** Gated by `G_ENABLE_EPISA` (default false).
-  When disabled, the EP-ISA core, map table, shadow buffer, and
-  program SRAM are eliminated.
-- **BRAM inference patterns.** `eth_pkt_buf_rx` and `eth_tx_pipe` use
-  separate clocked processes with unconditional sync reads for ECP5
-  DP16KD inference.  The EP-ISA program memory and shadow buffer in
-  `eth_top` use asynchronous reads.
-
-## Architecture
-
-```
-                     AXI4 Master (DMA, 128-bit)
-                               ^
-                  +------------+------------+
-                  |    eth_axi_mux_2to1     |
-                  |   (round-robin grant)   |
-                  +-----+-------------+-----+
-                        |             |
-                  eth_rx_ring     eth_tx_ring
-                   ^       ^          |
-         DMA port  |       | result   v
-                   |  eth_rx_pipe  eth_tx_pipe
-                   |  (parser, rss;   |
-                   |   eth_flow_table)v
-                   |       ^       eth_mac_tx
-                  eth_pkt_buf_rx      |
-                        ^             |
-                   eth_mac_rx         |
-                        ^             v
-                   eth_phy_wrap (RGMII/SGMII; RX via eth_async_fifo)
-
-   Sideband:  epp_core           <-> eth_mailbox <-> Host (BAR2)
-              ep_isa_core        <-> eth_flow_table (port 2), ep_isa_map
-              eth_regs           <-> BAR0
-              pci_cfg_msix       <-> PCI config space
-              eth_mdio           <-> PHY MDIO bus (driven by epp_core)
-              eth_irq_coal       -> msix_engine -> AXI4-Lite MSI writes
-              eth_stats          -> BAR0 counters
+```mermaid
+flowchart TB
+    accTitle: Ethernet controller datapath and host interfaces
+    subgraph NIC["eth_top"]
+        PHYRX["PHY adapter RX"]
+        PHYTX["PHY adapter TX"]
+        RXMAC["RX MAC and FCS check"]
+        BUF["RX frame buffer, two read ports"]
+        RXCLASS["Parser, RSS and flow lookup"]
+        RXDMA["RX ring"]
+        TXDMA["TX ring"]
+        TXBUF["TX frame buffer and offloads"]
+        TXMAC["TX MAC and FCS generation"]
+        MUX["Transaction-level AXI4 arbiter"]
+        PCI["PCI config, BAR0 and BAR2"]
+        EPP["Mailbox firmware and MDIO"]
+        IRQ["RX coalescer and MSI-X"]
+        PHYRX --> RXMAC --> BUF
+        BUF -->|Frame bytes| RXDMA
+        BUF -->|Independent read| RXCLASS
+        RXCLASS -->|Length and offload metadata| RXDMA
+        RXDMA -->|Acknowledge result| RXCLASS
+        TXDMA --> TXBUF --> TXMAC --> PHYTX
+        RXDMA & TXDMA <--> MUX
+        PCI -->|Ring bases and tail doorbells| RXDMA & TXDMA
+        PCI <-->|Mailbox| EPP
+        RXDMA -->|Frame completion| IRQ
+        EPP -->|Mailbox response| IRQ
+    end
+    WIREIN["External PHY"] --> PHYRX
+    PHYTX --> WIREOUT["External PHY"]
+    MUX <-->|128-bit AXI4| MEM["Host memory"]
+    IRQ --> HOSTIRQ["AXI4-Lite MSI-X writes or INTx"]
 ```
 
-Everything is instantiated and wired in `eth_top.vhd`; `eth_parser` and
-`eth_rss` are instantiated inside `eth_rx_pipe`.  `pci_cfg_msix` and
-`msix_engine` come from the `common` submodule.  MSI-X message writes
-leave on a separate AXI4-Lite master port (`msi_axi_out`), not through
-the 128-bit DMA mux.
+## Integration boundary and clocks
 
-## Data Path
+| Boundary | Contract |
+| --- | --- |
+| PCI configuration | Type 0 config space, BAR bases and enables, MSI-X and power management capabilities. The surrounding fabric drives the config strobes and routes BAR accesses. See the [SoC PCI subsystem](https://github.com/CoreTensor/soc/blob/main/rtl/pci_subsystem.vhd) for an integration example. |
+| BAR access | Separate 32-bit data, 16-bit offset, read and write strobe ports for BAR0 and BAR2. |
+| Host memory | One AXI4 master with 64-bit addresses and 128-bit data. A round-robin mux arbitrates RX and TX at transaction boundaries. MSI-X messages use a separate AXI4-Lite master. |
+| PHY | RGMII DDR or SGMII selected by `G_PHY_TYPE`, with RGMII as the default. The included adapters are behavioral. Clause 22 MDIO has separate input, output and output-enable signals. |
 
-### RX
+The core has a single system `clk` and an asynchronous-assert,
+synchronous-release reset. At one byte per clock, gigabit operation calls
+for 125 MHz. This clock drives the wrapper's `clk_125` and RGMII TXC.
+The RGMII adapter captures on PHY-supplied RXC and synchronizes into the
+system clock. A 16-entry, nine-bit FIFO follows the adapter. Both FIFO ports
+run on the system clock. The RGMII link indication follows reset release.
 
-1. **PHY** byte stream enters `eth_phy_wrap` (RGMII or SGMII, selected by
-   `G_PHY_TYPE` generic, default `"RGMII"`).  `eth_rgmii_if` and
-   `eth_sgmii_if` are behavioral adapters; `eth_rgmii_if` captures DDR
-   data on `rgmii_rxc` and synchronizes it into `clk_125` itself.  The
-   RX byte stream then passes through a 16-entry `eth_async_fifo`
-   (8 data + 1 error bit) whose two ports are both clocked by `clk_125`.
+## Receive path
 
-2. **MAC RX** (`eth_mac_rx`) strips preamble/SFD, validates FCS via CRC32,
-   detects VLAN tags, and tracks frame length.  An 8-entry FIFO holds
-   back 5 bytes so the FCS bytes are never forwarded.  Bad FCS, runts
-   (< 64 bytes including FCS) and frames > 2048 bytes are flagged with
-   `rx_error` on the last byte.
+1. The MAC detects preamble and start-of-frame delimiter, then checks CRC-32
+   and length. An eight-entry delay FIFO keeps the four FCS bytes out of the
+   payload stream. Bad FCS, runts below 64 bytes and frames above 2,048 bytes
+   are flagged on the last byte. These length bounds count FCS.
+2. The RX buffer writes speculatively into a 2 KiB circular SRAM. Good
+   end-of-frame commits a start pointer and length to each reader's
+   32-entry metadata FIFO. A frame error rolls the write pointer back.
+   Two SRAM copies permit independent classifier and DMA reads. The writer
+   must preserve data until both readers have released it.
+3. The classifier consumes the frame, parses it, computes a hash and looks
+   up a flow. It holds a result valid until the ring acknowledges it. The
+   ring consumes the matching payload through the second buffer port and
+   writes length, checksum flags, RSS hash and VLAN TCI in the completion.
+   The mark and queue fields are zero.
+4. The ring can fetch a posted descriptor before a frame is ready. When
+   classification completes, it writes the payload to up to four host
+   segments. It writes a completion and advances its head, then
+   acknowledges the classifier. This acknowledgement couples the metadata
+   read to the DMA read and limits how far classification can run ahead.
 
-3. **Packet buffer** (`eth_pkt_buf_rx`) is a 2 KB circular SRAM ring
-   buffer with frame-level commit/rollback.  Frames are committed on
-   good EOP; errored frames are discarded by reverting the write
-   pointer.  Two 32-entry metadata FIFOs (one per reader) track
-   (start_ptr, length) per frame.  Dual SRAM copies (for ECP5 DP16KD
-   inference) give independent read ports for the RX pipe and the RX
-   ring's DMA.
+The synchronous SRAM read ports re-prime after each accepted byte. Each
+reader therefore sustains at most one byte every two clocks, or 500 Mb/s of
+buffered bytes at 125 MHz before classification and DMA stalls. Because
+the wire carries framing overhead as well, this figure describes the
+internal read rate. Continuous gigabit ingress can overrun the buffer.
+The wrap and metadata-capacity defects, duplicated first byte on queued
+frames, and descriptor error paths that can desynchronize the readers are
+tracked in [BUGS.md](BUGS.md).
 
-4. **RX pipe** (`eth_rx_pipe`) is the classification sequencer.  It feeds
-   bytes to the parser, waits for the parse result, kicks RSS, issues a
-   flow table lookup, and resolves the final action:
+### Classification and programmable policy
 
-   ```
-   IDLE -> RECV -> PARSE -> RSS -> FLOW_LOOKUP -> OUTPUT
-                                        |
-                                   (optional EP-ISA)
-   ```
+The parser extracts MAC addresses, EtherType, one VLAN tag, IP addresses
+and TCP or UDP ports. Its IPv4 path assumes a 20-byte header and checks the
+IPv4 and supported transport checksums. Its IPv6 path assumes the base
+40-byte header and lacks IPv6 transport checksum accumulation. The result
+follows the last byte by one to four cycles depending on checksum folding.
 
-   - **Parser** (`eth_parser`): streaming L2/L3/L4 extraction.  Outputs
-     MAC addresses, ethertype, VLAN TCI, IP src/dst, TCP/UDP ports, and
-     IPv4 header checksum and (IPv4 only) TCP/UDP checksum verification
-     flags.  Handles a single VLAN tag, the IPv4 header as a fixed 20
-     bytes (the IHL field is captured but not used), and the fixed
-     40-byte IPv6 header (no extension headers).  The result is emitted
-     1 to 4 cycles after the last byte (checksum folds).
+RSS computes a Toeplitz hash of a 96-bit tuple with two 32-bit addresses and
+two 16-bit ports. It processes 32 tuple bits per cycle and returns a valid
+result four cycles after request. The low five hash bits index 32
+indirection entries, each yielding a three-bit queue. IPv6 contributes
+only the low 32 bits of each address. The flow lookup uses the same tuple,
+an XOR-folded set index and four ways compared in parallel. It takes two
+cycles, defaults to 256 entries and replaces way 0 on insertion into a
+full set. A second lookup port serves EP-ISA.
 
-   - **RSS** (`eth_rss`): Toeplitz hash over the IPv4 4-tuple:
-     src_ip[31:0], dst_ip[31:0], src_port, dst_port (96 bits),
-     computed iteratively over three cycles (32 input bits per cycle,
-     one hash in flight); `result_valid` follows the request by 4
-     cycles.  The low 5 bits of the 32-bit hash index a 32-entry table
-     of 8-bit entries; the low 3 bits of the entry are the queue ID.
-     IPv6 addresses are truncated to the low 32 bits.  The `RSS_CTRL`
-     register is stored but not used.
+The action vocabulary reserves PASS for RSS delivery, DROP for discard,
+MARK for a completion mark, and PUNT for queue 0 fallback. MIRROR and
+REDIRECT_TXQ are reserved. RUN_PROG can invoke the optional packet engine
+inside classification. The integrated ring uses queue 0 for all delivery
+and ignores the resolved queue and disposition. BAR0 has no flow-programming
+decode, and the mailbox ROM lacks flow commands, so the integrated table
+stays empty.
 
-   - **Flow table** (`eth_flow_table`): 4-way set-associative exact-match
-     table (256 entries default, register storage) keyed on the 96-bit
-     4-tuple.  XOR-fold hash computes the set index.  2-cycle pipelined
-     lookup: cycle 1 hashes and registers, cycle 2 compares all 4 ways.
-     Insert fills the first empty way; on a full set it replaces way 0
-     (no LRU).  Supports insert, delete, flush, and a second independent
-     lookup port for EP-ISA.
+EP-ISA is off by default (`G_ENABLE_EPISA`). When enabled it has 16
+32-bit registers, 512 64-bit instructions, a 64-entry direct-mapped
+key/value store, and a byte-addressed 256-byte packet shadow. The
+instruction set includes arithmetic, branches, packet reads, map and flow
+operations, eight internal counters and action return. `META_RD` currently
+acts as a NOP. Execution is bounded to 512 instructions, eight map operations
+and eight taken backward branches. Budget exhaustion yields PUNT.
+Shadow-buffer timing and wrap defects prevent reliable reads of the
+current frame. See [BUGS.md](BUGS.md).
 
-   The pipe reads `done` + `hit` + `action` in the same clock edge
-   (pulse-safe) so it works with any lookup latency.
+## Transmit path
 
-5. **RX ring** (`eth_rx_ring`) is an AXI4 burst master that fetches
-   64-byte descriptors (4 x 128-bit beats), writes packet data across
-   up to 4 scatter-gather segments, and posts 32-byte completions.
-   Completions are written at `ring_base + ring_size*64 + head*32`,
-   i.e. the completion array follows the descriptor array.
+The TX ring fetches one descriptor at a time, reads up to four host
+segments in 128-bit bursts, and serializes the beats into the 2 KiB TX
+buffer. The offload fields select optional insertion of a four-byte VLAN
+tag at the EtherType offset and a single one's-complement checksum.
+`csum_start` sets the sum's start offset and `csum_off` selects the
+writeback offset. The MAC emits preamble and start-of-frame delimiter,
+generates FCS and enforces a 12-byte interframe gap. The host supplies any
+padding needed for a minimum-length frame. An oversized descriptor can
+wrap the staging buffer. See [BUGS.md](BUGS.md).
 
-### TX
+The ring starts completion when the TX pipe hands its last byte to the
+MAC. This indicates completion of buffer handoff. FCS emission and
+interframe gap are MAC work that follows.
 
-1. **TX ring** (`eth_tx_ring`) fetches descriptors (up to 4 S/G
-   segments), reads packet data via AXI4 burst reads (128-bit beats
-   deserialized to bytes), and posts a completion once `eth_tx_pipe`
-   signals `tx_done` (last byte handed to the MAC).  One frame is in
-   flight at a time.
+## Host rings and interrupts
 
-2. **TX pipe** (`eth_tx_pipe`) is a 2 KB BRAM-based store-and-forward
-   stage.  It supports VLAN tag insertion (4-byte inject at ethertype
-   offset; descriptor flags bit 2) and one 16-bit one's-complement
-   checksum per frame, summed from the descriptor's `csum_start` and
-   written at `csum_off` (descriptor flags bit 0).
+Each ring has a private 64-bit base and 16 entries. Host software writes
+the descriptor and buffer contents before advancing the tail doorbell.
+The device owns the head and processes descriptors while head and tail
+differ and the queue is enabled. Software inspects the matching completion
+before reclaiming the descriptor and its buffers.
 
-3. **MAC TX** (`eth_mac_tx`) inserts preamble/SFD, computes and appends
-   FCS, and enforces a 12-byte IFG.  It does not pad short frames.
+| Host-memory region | Address for entry `i` | DMA transfer |
+| --- | --- | --- |
+| Descriptor array | `base + i * 64` | Four 128-bit beats |
+| Completion array | `base + 16 * 64 + i * 32` | Two 128-bit beats |
 
-4. Both rings share the AXI4 bus via `eth_axi_mux_2to1` (round-robin,
-   transaction-level grant).
+RX uses DMA writes for payload. TX uses DMA reads for payload. Both
+directions read descriptors and write completions. See [descriptor and
+completion layouts](rtl/eth_pkg.vhd) and the [register definitions](rtl/eth_regs_pkg.vhd)
+for bit encodings.
 
-## Programmable Engines
+| Window | Current behavior |
+| --- | --- |
+| BAR0 `0x0000` and `0x0100` | Device control/status, interrupt status, MAC address, RSS key and indirection table. RSS and interrupt control fields are stored without controlling their respective engines. |
+| BAR0 `0x0200`–`0x04FF` | Defined flow, program and map windows. The RTL leaves these windows unimplemented. |
+| BAR0 `0x1000` and `0x2000` | Queue 0 RX and TX control, ring base and tail doorbell. The address map reserves eight queues per direction at a `0x40` stride. |
+| BAR0 `0x4000` and `0x5000` | MSI-X table and pending bit array (PBA) locations. Vector 16 aliases vector 0, and PBA reads return zero. |
+| BAR0 `0x6000`–`0x60FF` | Statistics counters. |
+| BAR2 `0x0000`–`0x0018` | Mailbox opcode, parameter, doorbell, response status/data, acknowledge and status. Program and map upload windows are reserved. |
 
-### EP-ISA (Ethernet Processor ISA)
+RX queue 0 feeds MSI-X vector 0 through a packet-count and timer
+coalescer. Its thresholds are constants and the packet threshold is one.
+The mailbox drives a request for vector 16, whose table entry is
+unreachable. TX has no interrupt request wired to the top level. With
+MSI-X disabled, the RX and mailbox sources drive legacy INTx. The current
+function ignores PCI Bus Master Enable and INTx Disable and can only issue
+MSI-X writes below 4 GiB. See [BUGS.md](BUGS.md).
 
-A lightweight packet processing core triggered per-packet when a flow
-table entry has action `ACT_RUN_PROG`.  Gated by `G_ENABLE_EPISA`
-generic (default false).
+### Link-management firmware
 
-- 16 x 32-bit registers, 64-bit instructions, 512-entry program memory.
-- Arithmetic (ADD, SUB, AND, OR, XOR, SHL, SHR, CMP), branches (BEQ,
-  BNE, BLT, BGE, JMP), immediates (LDI, ADDI).
-- Packet access: `PKT_RD8/16/32` read bytes into registers from a
-  256-byte shadow buffer in `eth_top`; addresses wrap modulo 256.
-  (The shadow buffer's contents are wrong; see [BUGS.md](BUGS.md).)
-- `META_RD` is decoded but executes as a NOP.
-- Map operations: `MAP_LOOKUP/UPDATE/DELETE` against `ep_isa_map`
-  (64-entry direct-mapped table, 32-bit keys and values).
-- Flow table: `FLOW_LOOKUP` via the second lookup port.
-- Counter: `CTR_INC` adds a register to one of 8 internal 32-bit
-  counters (not readable outside the core).
-- Action: `ACTION` sets the result action from r0 and halts.
-- Budget enforcement: max 512 instructions, 8 map ops, 8 taken backward
-  branches per packet.  Exceeding any limit forces `ACT_PUNT`.
+The Ethernet Policy Processor (EPP) is an RV32I-subset core with a fixed
+256-word instruction ROM, 16 KiB of data memory and custom CSR, mailbox
+and blocking MDIO operations. Its ROM polls BAR2 and handles SET_LINK,
+GET_LINK, GET_MAC (low 32 bits), LOAD_PROG and GET_FW_VER. It leaves
+MDIO and the flow-table CSRs unused. SET_LINK writes a CSR whose output
+is unconnected at the top level, and LOAD_PROG fails to assert the
+program-memory write strobe. See [firmware ROM](rtl/epp_ucode_pkg.vhd)
+and [BUGS.md](BUGS.md).
 
-### EPP (Ethernet Policy Processor)
+## Verification and FPGA results
 
-An RV32I-subset core with custom instructions for CSR access, blocking
-MDIO read/write, and mailbox access.  It runs from a 256-word
-instruction memory initialized from `epp_ucode_pkg` (`eth_top` ties
-off its write port) and has 16 KB of data memory.  The ROM firmware
-polls the mailbox and handles SET_LINK (writes the LINK_CTRL CSR,
-which `eth_top` leaves unconnected), GET_LINK, GET_MAC (low 32 bits),
-LOAD_PROG and GET_FW_VER; other opcodes get an error response.  The
-core also has CSRs for flow table insert/delete/flush and EP-ISA
-program writes; the ROM firmware does not use the flow table CSRs or
-MDIO, and its LOAD_PROG never completes a program write (see
-[BUGS.md](BUGS.md)).
+Run `make check` for warning-as-error analysis and 44 GHDL testbenches.
+`tb_eth_top` and the `tb_eth_e2e*` benches exercise integrated paths.
+The parser, rings, coalescer, MSI-X and embedded engines have component
+tests. See [tests/vunit](tests/vunit) and [test skips](tests/skip.mk).
 
-## Action Vocabulary
+| ECP5-5G-EVN harness | Scope | Recorded result |
+| --- | --- | --- |
+| `eth_megatest` | MAC loopback and parsing, including VLAN and IP checksum cases | 1,454 LUT4, 189 MHz post-route Fmax |
+| `eth_nic_megatest` | Internal RX/TX with BRAM-backed host memory, completions, statistics and coalescing. Instantiates the datapath directly with a four-entry flow table. | 9,052 LUT4, 3,881 FF, 7 DP16KD, 1 PLL, 110 MHz post-route Fmax |
 
-Flow table entries and EP-ISA programs resolve to one of the following
-(`eth_pkg`, low nibble of the 8-bit action).  The effects are the
-intended ones; `eth_top` does not yet apply the resolved action (see
-Current Limitations).
+Both results use a 24 MHz target. Historical on-board LED loopback
+validation predates the repository split. The figures characterize the
+harnesses and leave PHY timing, PCIe transport, sustained gigabit ingress
+and silicon validation open.
 
-| Action           | Effect                                      |
-|------------------|---------------------------------------------|
-| `ACT_PASS`       | Deliver to RSS-selected queue               |
-| `ACT_DROP`       | Discard frame silently                      |
-| `ACT_MARK`       | Deliver with a mark value in the completion  |
-| `ACT_MIRROR`     | Reserved (no effect)                        |
-| `ACT_REDIRECT_TXQ` | Reserved (no effect)                     |
-| `ACT_RUN_PROG`   | Invoke EP-ISA program for further classify  |
-| `ACT_PUNT`       | Deliver to queue 0 (fallback / EP-ISA error) |
-
-## Register Map
-
-**BAR0** (64 KB).  `eth_regs_pkg` defines global registers (0x0000),
-RSS (0x0100), flow table (0x0200), EP-ISA program (0x0300), map
-(0x0400), 8 RXQ (0x1000 + q*0x40) and 8 TXQ (0x2000 + q*0x40) register
-blocks, the MSI-X table (0x4000), PBA (0x5000) and statistics
-(0x6000).  `eth_regs` implements DEV_ID, DEV_VER, DEV_CTRL,
-DEV_STATUS (link up, FW ready), INT_CTRL, INT_STATUS (bit 0 =
-mailbox), MAC address, RSS_CTRL, RSS key and indirection table, and
-for queue 0 only CTRL, RING_BASE_LO/HI and a TAIL write that acts as a
-doorbell.  Other offsets read as zero and ignore writes.  `eth_top`
-decodes the MSI-X table window and the statistics counters
-(0x6000-0x60FF) itself.
-
-**BAR2** (64 KB): `eth_mailbox` decodes a single command/response
-mailbox: CMD_OPCODE (0x00), CMD_PARAM (0x04), CMD_DOORBELL (0x08),
-RSP_STATUS (0x0C), RSP_DATA (0x10), RSP_ACK (0x14), STATUS (0x18).
-The program and map upload windows defined in `eth_regs_pkg` are not
-decoded.
-
-17 MSI-X vectors are defined: 0-7 per-queue RX, 8-15 per-queue TX, 16
-async events.  `eth_top` drives vector 0 (RX queue 0, from
-`eth_irq_coal`) and vector 16 (mailbox).  `eth_irq_coal` coalesces by
-packet count and timer.  Legacy INTx (`intx_irq`) is asserted for the
-same sources when MSI-X is not enabled.
-
-PCIe Type 0 config space via `common`'s `pci_cfg_msix` with MSI-X
-capability (offset 0x50, table at BAR0+0x4000, PBA at BAR0+0x5000) and
-Power Management capability (offset 0x60).  `eth_top` passes the IDs,
-class code and BAR masks as literal generics; the same values are
-defined in `pci_eth_pkg`, which the testbenches use.
-
-## Resource Usage (ECP5-85K, eth_nic_megatest)
-
-`eth_nic_megatest` instantiates the data-path blocks directly (no
-`eth_top`, PHY, PCI config, mailbox, MDIO, EPP, EP-ISA or MSI-X), with
-a 4-entry flow table.
-
-| Resource       | Used    | Available | Utilization |
-|----------------|---------|-----------|-------------|
-| LUT4           | 9,052   | 83,640    | 10%         |
-| Flip-flops     | 3,881   | 83,640    | 4%          |
-| BRAM (DP16KD)  | 7       | 208       | 3%          |
-| PLL (EHXPLLL)  | 1       | 4         | 25%         |
-
-Fmax: 110 MHz after routing (24 MHz constraint).
-
-## Current Limitations
-
-- **Single queue.** `eth_top` instantiates one RX ring and one TX ring
-  (queue 0).  The register map defines 8 RXQ + 8 TXQ, but only the
-  queue 0 CTRL, base and tail-doorbell registers reach the rings, and
-  ring size is fixed at `ETH_DEFAULT_RING_SIZE` (16 entries).
-- **RX classification result is not applied.** `eth_rx_pipe` computes
-  an RSS queue and a flow/EP-ISA action, but `eth_top` does not consume
-  them: every received frame is delivered to RX queue 0, `ACT_DROP` and
-  `ACT_PUNT` do not change delivery, and the completion mark and queue
-  ID fields are always zero.
-- **No host path to the flow table.** The BAR0 flow table registers
-  are not implemented and the EPP ROM firmware has no flow command, so
-  the flow table stays empty.
-- **Interrupts.** Only MSI-X vectors 0 (RX queue 0) and 16 (mailbox)
-  are driven.  `eth_irq_coal` thresholds are the constants
-  `ETH_IRQ_PKT_THRESH` (1 packet) and `ETH_IRQ_TIMER_THRESH`; the
-  per-queue IRQ_COAL registers and INT_CTRL are not wired.
-- **No jumbo frames.** Max frame = 2048 bytes.
-- **IPv6 L4 checksum not computed.** The parser initializes the L4
-  pseudo-header accumulator for IPv4 only.
-- **No IPv4 options or IPv6 extension headers.** The parser assumes a
-  20-byte IPv4 header and the fixed 40-byte IPv6 header; anything else
-  gives an incorrect L4 offset.
-- **RSS is IPv4-only.** IPv6 addresses are truncated to the low 32
-  bits, producing poor hash distribution for v6 traffic.
-- **EP-ISA shadow buffer is 256 bytes.** Programs cannot read beyond
-  byte 255 of a frame.
-- **Flow table eviction is degenerate.** Full set → way 0 replaced
-  unconditionally.
-
-## Testing
-
-### Simulation (`make check`)
-
-44 self-checking testbenches in `tests/vunit/`: one per RTL module
-except `eth_axi_mux_2to1`, plus packages, `eth_top`, end-to-end paths,
-MSI-X and PCI configuration:
-
-| Area            | Key testbenches                                    |
-|-----------------|----------------------------------------------------|
-| MAC             | tb_eth_crc32, tb_eth_mac_rx, tb_eth_mac_tx         |
-| Parsing         | tb_eth_parser (IPv4/IPv6/VLAN/ARP)                 |
-| Classification  | tb_eth_rss, tb_eth_flow_table                      |
-| DMA             | tb_eth_rx_ring, tb_eth_tx_ring                     |
-| EP-ISA          | tb_ep_isa_alu, tb_ep_isa_core, tb_ep_isa_limits    |
-| EPP             | tb_epp_csr_rw, tb_epp_mbox_cmds, tb_epp_mdio_rw   |
-| Integration     | tb_eth_top, tb_eth_e2e, tb_eth_e2e_advanced, tb_eth_e2e_stress |
-| PCIe / IRQ      | tb_pci_eth_cfg, tb_eth_msix, tb_eth_irq_coal       |
-
-### FPGA Harnesses (`fpga/ecp5/`, `make docker-eth-test-ecp5`)
-
-Self-checking LED harnesses for the ECP5-5G-EVN (12 MHz input, 24 MHz
-sys_clk from the PLL in `eth_pll_top.v`); harness source lists are in
-`fpga/ecp5/ecp5.mk`:
-
-| Harness            | What it checks                                        |
-|--------------------|-------------------------------------------------------|
-| eth_megatest       | MAC TX -> MAC RX -> parser: ARP, IPv4/UDP fields, VLAN, IP checksum good/bad (12 tests) |
-| eth_nic_megatest   | Data path with BRAM-backed AXI memory (`common`'s `eth_bram_axi_slave`): registers, TX+RX rings, completions, RX data, stats, IRQ coalescing (8 tests) |
-
-LED protocol (LEDs active-low): LED7 = heartbeat; LED6:0 = current test
-number while running, failing test number on failure, knight rider on
-pass.
-
-```bash
+```sh
 make docker-eth-test-ecp5 ETH_TEST=eth_nic_megatest
 make program-eth-test
 ```
 
-## Build
+The RX and TX frame SRAMs use synchronous-read inference patterns for ECP5
+block RAM. The EP-ISA program and shadow memories use asynchronous reads.
 
-```bash
-make lint                           # lint (--warn-error)
-make check                          # lint + all unit tests
-make unit-test MODULE=eth_parser    # one testbench
-```
+## RTL entry points
 
-Source order is defined in `sources.mk` (`ETH_PKGS`, `ETH_SRCS`):
-packages first, then modules in dependency order, `eth_top.vhd` last.
-Shared packages and `pci_cfg_msix`/`msix_engine` come from
-`common/sources.mk`.
+Start at [eth_top](rtl/eth_top.vhd) for integration wiring. Use
+[eth_pkg](rtl/eth_pkg.vhd) for the descriptor and completion ABI,
+[eth_regs_pkg](rtl/eth_regs_pkg.vhd) for BAR definitions and
+[sources.mk](sources.mk) for compile order (`ETH_PKGS`, `ETH_SRCS`).
+The pinned [common dependency](common) supplies AXI definitions, PCI
+configuration, MSI-X and the shared RV32I package.

@@ -3,84 +3,58 @@ SPDX-FileCopyrightText: 2026 CoreTensor Inc.
 SPDX-License-Identifier: CERN-OHL-S-2.0
 -->
 
-# eth
+# Gigabit Ethernet controller
 
-Gigabit Ethernet NIC in VHDL-2008: full RX/TX data path from PHY to host
-DMA, hardware packet classification (parser, RSS, flow table), a
-programmable packet-processing engine (EP-ISA), and an embedded RV32I
-policy processor (EPP) for link management, behind a PCIe function
-interface (configuration space, BARs, MSI-X).
+This VHDL-2008 NIC connects an Ethernet MAC to host memory for the CoreTensor
+open-source PC. The i686 SoC instantiates it as a PCI function behind its
+on-chip transaction-level PCIe fabric. The core exposes configuration and BAR
+register ports, a 128-bit AXI4 DMA master, and a separate interrupt message
+port. A discrete card would need PCIe link and transaction logic around the
+core. [i686 SoC integration](https://github.com/CoreTensor/soc/blob/main/rtl/pci_subsystem.vhd)
 
-Byte-wide datapath, store-and-forward on both paths, 128-bit AXI4 DMA,
-2048-byte maximum frame. Current limitations: one RX and one TX queue are
-wired (the register map defines 8+8), and the RX classification result (RSS
-queue, flow/EP-ISA action) is computed but not applied to delivery. Design
-details and the full list: [DESIGN.md](DESIGN.md).
+```mermaid
+flowchart TB
+    accTitle: Ethernet receive and transmit paths
+    accDescr: Receive passes through the MAC, frame buffer and ring to host memory. Transmit moves from host memory through the ring, offloads and MAC to the PHY.
+    subgraph RX["Receive"]
+        direction LR
+        RXPHY["Ethernet PHY"] --> RXB["MAC and frame buffer"] --> RXD["RX ring DMA"] --> RXH["Host memory"]
+    end
+    subgraph TX["Transmit"]
+        direction LR
+        TXH["Host memory"] --> TXD["TX ring DMA"] --> TXB["Offloads and MAC"] --> TXPHY["Ethernet PHY"]
+    end
+    RX ~~~ TX
+```
 
-## Blocks
+| Feature | Current RTL |
+| --- | --- |
+| Frame handling | Byte-wide, store-and-forward RX and TX. RX checks FCS and accepts frames up to 2,048 bytes including FCS. TX generates FCS and interframe gap. Sustained RX is limited by the frame buffer's half-rate reads. |
+| Host queues | One RX and one TX ring, 16 descriptors each, up to four scatter/gather segments per descriptor. The register map reserves space for eight rings in each direction. |
+| Offload | TX can insert a VLAN tag and a descriptor-directed checksum. RX returns VLAN, checksum and hash metadata. The classifier computes a queue and an action, and delivery uses queue 0. |
+| Link and policy | RGMII and SGMII adapter models, a Clause 22 MDIO master, and a mailbox to an embedded RV32I-subset processor. Platform integration supplies hardware-qualified PHY I/O. |
+| Notifications | RX triggers MSI-X vector 0 or a legacy interrupt. The mailbox has a legacy interrupt path and a known MSI-X vector alias. |
 
-| File | Entity / package | Purpose |
-|---|---|---|
-| `rtl/eth_top.vhd` | `eth_top` | NIC top level: instantiates and wires everything below |
-| `rtl/eth_pkg.vhd`, `rtl/eth_regs_pkg.vhd` | packages | Core types/records; BAR0/BAR2 register map |
-| `rtl/pci_eth_pkg.vhd` | `pci_eth_pkg` | PCIe IDs, class code, BARs for `pci_cfg_msix` |
-| `rtl/eth_regs.vhd` | `eth_regs` | BAR0 register file (AXI4-Lite style ports) |
-| `rtl/eth_mailbox.vhd` | `eth_mailbox` | BAR2 host/firmware command-response mailbox |
-| `rtl/eth_mac_rx.vhd`, `eth_mac_tx.vhd` | MAC | RX: preamble/SFD detect, FCS check, length/VLAN; TX: preamble/SFD insert, FCS append, IFG |
-| `rtl/eth_crc32.vhd` | `eth_crc32` | IEEE 802.3 CRC-32, byte at a time |
-| `rtl/eth_phy_wrap.vhd`, `eth_rgmii_if.vhd`, `eth_sgmii_if.vhd` | PHY | RGMII/SGMII selection; behavioral DDR/PCS adapters for simulation |
-| `rtl/eth_mdio.vhd` | `eth_mdio` | IEEE 802.3 clause 22 MDIO master |
-| `rtl/eth_async_fifo.vhd` | `eth_async_fifo` | Gray-pointer async FIFO for clock-domain crossing |
-| `rtl/eth_pkt_buf_rx.vhd` | `eth_pkt_buf_rx` | Ingress store-and-forward frame buffer |
-| `rtl/eth_parser.vhd` | `eth_parser` | Streaming L2/L3/L4 parser, one byte per clock |
-| `rtl/eth_rss.vhd` | `eth_rss` | Toeplitz hash over the IPv4 4-tuple (receive-side scaling) |
-| `rtl/eth_flow_table.vhd` | `eth_flow_table` | 4-way set-associative exact-match flow table, 2-cycle lookup |
-| `rtl/eth_rx_pipe.vhd` | `eth_rx_pipe` | RX sequencer: buffer → parser → RSS → flow table → queue select |
-| `rtl/eth_tx_pipe.vhd` | `eth_tx_pipe` | TX store-and-forward with VLAN insertion and checksum offload |
-| `rtl/eth_rx_ring.vhd`, `eth_tx_ring.vhd` | rings | Per-queue descriptor ring controllers; self-contained AXI4 burst masters |
-| `rtl/eth_axi_mux_2to1.vhd` | `eth_axi_mux_2to1` | Transaction-level round-robin AXI4 2:1 mux |
-| `rtl/eth_irq_coal.vhd` | `eth_irq_coal` | Per-queue interrupt coalescing |
-| `rtl/eth_stats.vhd` | `eth_stats` | MIB statistics counters |
-| `rtl/ep_isa_pkg.vhd`, `ep_isa_core.vhd`, `ep_isa_decode.vhd`, `ep_isa_alu.vhd`, `ep_isa_map.vhd` | EP-ISA | Optional (`G_ENABLE_EPISA`) bounded packet-processing engine: 64-bit instructions, decoder, ALU, hash-map storage |
-| `rtl/epp_core.vhd`, `epp_isa_pkg.vhd`, `epp_dmem_pkg.vhd`, `epp_ucode_pkg.vhd` | EPP | Ethernet policy processor: RV32I subset + Ethernet extensions, firmware ROM and data memory |
-| `sim/eth_phy_model.vhd` | `eth_phy_model` | Simulation-only PHY model: frame injection and capture (not used by the current tests) |
-| `fpga/ecp5/eth_megatest.vhd`, `eth_nic_megatest.vhd`, `eth_pll_top.v` | FPGA harnesses | ECP5 LED-validation harnesses (MAC + parser; NIC data path) and PLL wrapper |
+See [DESIGN.md](DESIGN.md) for clocking, buffering, host descriptor ownership,
+DMA and completion sequencing, and the design intent behind programmable RX
+classification. See [BUGS.md](BUGS.md) for known frame handling and host
+interface defects.
 
-`sources.mk` exports `ETH_PKGS` and `ETH_SRCS` (compile order, prefixed
-with `$(ETH_DIR)`). Dependencies: `common` (AXI packages, MSI-X engine,
-`pci_cfg_msix`, `rv32i_base_pkg`).
-
-## Quick start
+## Build and verify
 
 ```sh
 git clone https://github.com/CoreTensor/eth.git
 cd eth
-make setup        # pinned rtl-build and common submodules
-make check        # lint (--warn-error) + 44 unit testbenches
+make setup
+make check
 make unit-test MODULE=eth_parser
 ```
 
-Live dependency checkouts: `make check RTL_BUILD=../rtl-build COMMON=../common`.
-
-FPGA (ECP5-5G EVN, Docker): `make docker-eth-test-ecp5 ETH_TEST=<harness>`,
-then `make program-eth-test`. Harnesses: `eth_megatest` (default), `eth_nic_megatest`.
-
-## Tests
-
-44 self-checking testbenches in `tests/vunit/` covering every block and
-`eth_top`, plus PCI configuration (`tb_pci_eth_cfg`). Skip lists:
-`tests/skip.mk`.
-
-## Validation status
-
-- Simulation (GHDL): all 44 testbenches pass.
-- FPGA: DESIGN.md records earlier LED validation on the
-  ECP5-5G EVN at 24 MHz. Both harnesses build to bitstreams (ECP5 Docker
-  image, 15 GB cap): `eth_megatest` 1454 LUT4 at 189 MHz,
-  `eth_nic_megatest` 9052 LUT4 at 110 MHz (target 24 MHz). Not re-run on
-  hardware since the split.
-- Not silicon-validated.
-- Known bugs: [BUGS.md](BUGS.md).
+The GHDL suite includes 44 self-checking testbenches, including descriptor
+DMA and integrated RX/TX. The ECP5 harnesses exercise internal loopback
+at a 24 MHz target clock. See [verification scope](DESIGN.md#verification-and-fpga-results)
+for coverage and measured FPGA results. See [CONTRIBUTING.md](CONTRIBUTING.md)
+for the development workflow.
 
 ## License
 
